@@ -1,0 +1,37 @@
+name: Coleta Candles Binance (15m)
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'  # Executa aos minutos 00, 15, 30 e 45 (UTC)
+  workflow_dispatch:        # Habilita o botão "Run workflow" para testes manuais
+
+permissions:
+  contents: write           # Permite que o workflow faça commit no repositório
+
+jobs:
+  coletar-dados:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar bibliotecas
+        run: pip install requests pandas
+
+      - name: Executar coletor de candles
+        run: python coletor.py
+
+      - name: Salvar CSV atualizado no GitHub
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add dados/candles_15m_top5.csv
+          git diff --staged --quiet || git commit -m "data: atualiza candles 15m binance"
+          git push
