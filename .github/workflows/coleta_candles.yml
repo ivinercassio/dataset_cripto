@@ -1,21 +1,42 @@
-name: Coleta Candles Binance (15m)
+name: Coleta Ao Vivo Binance (30m - 24h)
 
 on:
-  schedule:
-    - cron: '*/15 * * * *'  # Executa aos minutos 00, 15, 30 e 45 (UTC)
-  workflow_dispatch:        # Habilita o botão "Run workflow" para testes manuais
+  push:
+    branches:
+      - main
+    paths:
+      - 'coletor.py'
+      - '.github/workflows/coleta_candles.yml'
+  workflow_dispatch:  # Permite disparar manualmente quando quiser
 
 permissions:
-  contents: write           # Permite que o workflow faça commit no repositório
+  contents: write
+
+concurrency:
+  group: coleta-cripto-24h
+  cancel-in-progress: false
+
+env:
+  ARQUIVO_SAIDA: dados/criptos_ao_vivo_30m_24h.csv
+  INTERVALO_CANDLE: 30m
+  INTERVALO_MINUTOS: 30
 
 jobs:
-  coletar-dados:
+  coletar-24h:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Limite do GitHub por job é 360 min (6h). Cada bloco roda ~240 min (4h).
+    timeout-minutes: 270
+    strategy:
+      fail-fast: false
+      max-parallel: 1  # Um bloco por vez: 6 blocos × 4h = 24h contínuas
+      matrix:
+        bloco: [1, 2, 3, 4, 5, 6]
 
     steps:
-      - name: Baixar repositório
+      - name: Baixar repositório (último commit da main)
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Configurar Python
         uses: actions/setup-python@v5
@@ -23,15 +44,66 @@ jobs:
           python-version: '3.12'
 
       - name: Instalar bibliotecas
-        run: pip install requests pandas
+        run: pip install -q requests pandas
 
-      - name: Executar coletor de candles
-        run: python coletor.py
-
-      - name: Salvar CSV atualizado no GitHub
+      - name: Executar ciclo de coletas ao vivo (bloco ${{ matrix.bloco }}/6)
+        env:
+          BLOCO_ATUAL: ${{ matrix.bloco }}
         run: |
+          INTERVALO_SEG=$(( INTERVALO_MINUTOS * 60 ))
+
+          # Blocos 1 a 5: 8 coletas + espera final de 30 min (4h cada)
+          # Bloco 6: 9 coletas sem espera final (encerra exatamente em 24h00 = 49 coletas)
+          if [ "$BLOCO_ATUAL" -eq 6 ]; then
+            TOTAL_COLETAS=9
+            ESPERAR_APOS_ULTIMA="false"
+          else
+            TOTAL_COLETAS=8
+            ESPERAR_APOS_ULTIMA="true"
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add dados/candles_15m_top5.csv
-          git diff --staged --quiet || git commit -m "data: atualiza candles 15m binance"
-          git push
+
+          for i in $(seq 1 "$TOTAL_COLETAS"); do
+            INICIO_CICLO=$(date +%s)
+            AGORA_UTC=$(date -u '+%Y-%m-%d %H:%M UTC')
+            echo "=== Bloco $BLOCO_ATUAL/6 | Coleta $i/$TOTAL_COLETAS | $AGORA_UTC ==="
+
+            # Mantém o branch local atualizado antes de gravar no CSV
+            git pull --rebase origin main || echo "Aviso: falha no pull inicial."
+
+            # Executa uma coleta ao vivo (falha isolada não derruba o bloco inteiro)
+            ARQUIVO_SAIDA="$ARQUIVO_SAIDA" INTERVALO="$INTERVALO_CANDLE" python coletor.py || \
+              echo "Aviso: erro no script na coleta $i."
+
+            # Faz commit e push imediatamente após cada coleta
+            if [ -f "$ARQUIVO_SAIDA" ]; then
+              git add "$ARQUIVO_SAIDA"
+              if ! git diff --staged --quiet; then
+                git commit -m "data: coleta ao vivo 30m ($AGORA_UTC) [skip ci]"
+                if ! (git pull --rebase origin main && git push origin HEAD:main); then
+                  echo "Push falhou, tentando novamente em 10s..."
+                  sleep 10
+                  git pull --rebase origin main && git push origin HEAD:main || \
+                    echo "Aviso: falha ao enviar push na coleta $i."
+                fi
+              else
+                echo "Sem alterações no CSV para commitar."
+              fi
+            else
+              echo "Arquivo $ARQUIVO_SAIDA ainda não foi criado."
+            fi
+
+            # Aguarda o restante dos 30 min descontando o tempo gasto no script e no git push
+            if [ "$i" -lt "$TOTAL_COLETAS" ] || [ "$ESPERAR_APOS_ULTIMA" = "true" ]; then
+              DECORRIDO=$(( $(date +%s) - INICIO_CICLO ))
+              RESTANTE=$(( INTERVALO_SEG - DECORRIDO ))
+              if [ "$RESTANTE" -gt 0 ]; then
+                echo "Aguardando ${RESTANTE}s até a próxima coleta..."
+                sleep "$RESTANTE"
+              fi
+            fi
+          done
+
+          echo "Bloco $BLOCO_ATUAL/6 concluído."
